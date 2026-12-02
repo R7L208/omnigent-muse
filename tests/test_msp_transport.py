@@ -266,9 +266,13 @@ class _RecordingLaunch:
         self.env = env
         self.cwd = cwd
         self.cleaned = False
+        self.helpers_stopped = False
 
     def cleanup(self) -> None:
         self.cleaned = True
+
+    def stop_helpers(self) -> None:
+        self.helpers_stopped = True
 
 
 class _RecordingSandbox:
@@ -331,7 +335,9 @@ async def test_sandboxed_spawn_uses_launch_plan_and_removes_launcher(
         )
     ]
     assert sandbox.launches[0].cleaned
+    assert not sandbox.launches[0].helpers_stopped
     await transport.close()
+    assert sandbox.launches[0].helpers_stopped
 
 
 async def test_sandboxed_spawn_failure_still_removes_launcher(monkeypatch) -> None:
@@ -349,6 +355,7 @@ async def test_sandboxed_spawn_failure_still_removes_launcher(monkeypatch) -> No
         )
 
     assert [launch.cleaned for launch in sandbox.launches] == [True]
+    assert [launch.helpers_stopped for launch in sandbox.launches] == [True]
 
 
 async def test_sandbox_errors_propagate_without_spawning(monkeypatch) -> None:
@@ -421,6 +428,7 @@ async def test_cancelled_spawn_removes_the_abandoned_launcher(monkeypatch) -> No
             break
         await asyncio.sleep(0.01)
     assert [launch.cleaned for launch in sandbox.launches] == [True]
+    assert [launch.helpers_stopped for launch in sandbox.launches] == [True]
 
 
 def test_sandboxed_transport_rejects_a_different_cwd(tmp_path) -> None:
@@ -470,8 +478,11 @@ async def test_respawn_rebuilds_launch_from_same_sandbox(monkeypatch) -> None:
         env={"HOME": "/home/test"}, provider="echo", sandbox=cast(Any, sandbox)
     )
     await transport._handle_error(MspConnectionClosed("dead"))
+    assert sandbox.launches[0].helpers_stopped
     await transport._get_client()
+    assert not sandbox.launches[1].helpers_stopped
     await transport.close()
+    assert sandbox.launches[1].helpers_stopped
 
     assert sandbox.calls[0] == sandbox.calls[1]
     assert argvs == [

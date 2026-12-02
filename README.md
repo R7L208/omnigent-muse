@@ -154,6 +154,11 @@ Inside the sandbox the harness:
   equivalents), which a broader read grant would otherwise expose. A path the
   spec grants inside one of them stays visible.
 
+- starts Omnigent's parent-side helpers when `os_env.sandbox` configures
+  `egress_rules`, `credential_proxy`, or `git_ssh` (isolating direct network
+  access, staging proxy/CA/git-SSH variables onto the spawn allowlist, and
+  stopping helpers on transport close or respawn).
+
 The login is readable inside the sandbox, so its shell tool can read your
 Muse token, as with Omnigent's Claude and Codex harnesses.
 
@@ -175,9 +180,6 @@ unsandboxed launch:
     sandbox:
       type: none
   ```
-- `egress_rules`, `credential_proxy` and `git_ssh`: each needs a helper the
-  parent starts (the egress proxy or the git SSH relay), which this harness
-  does not start yet ([#30](https://github.com/R7L208/omnigent-muse/issues/30));
 - a write grant that covers the system temporary directory (e.g.
   `write_paths: ["/tmp"]`), which holds the sandbox launcher;
 - `allow_network: false` with any provider except `echo` — the `meta` and

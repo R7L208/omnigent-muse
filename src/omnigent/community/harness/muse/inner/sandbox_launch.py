@@ -48,14 +48,26 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import omnigent.inner
-from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.inner.credential_proxy import (
+    MaterializedFile,
+    prepare_credential_proxy_runtime,
+)
+from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSpec
+from omnigent.inner.egress.controller import (
+    EgressProxyHandle,
+    apply_egress_env,
+    start_egress_proxy,
+)
+from omnigent.inner.egress.rules import parse_rules
 from omnigent.process_logging import data_dir
 from omnigent.sandbox import (
     SandboxPolicy,
+    cleanup_private_tmpdir,
     create_exec_launcher,
+    create_private_tmpdir,
     get_backend,
     resolve_sandbox,
     with_additional_read_roots,
@@ -91,9 +103,63 @@ _XDG_KINDS = tuple(_XDG_DEFAULTS)
 # Copied, so a settings change made inside the sandbox stays there.
 _COPIED_FILES = ("settings.json",)
 _RELEASE_INFO_ENV = "MUSE_RELEASE_INFO"
+_CONFLICTING_PROXY_ENV_VARS = ("ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
 # The launcher imports omnigent inside the sandbox, so its package must be
 # readable; for an editable install it is a checkout outside the venv.
 _FRAMEWORK_PACKAGE_ROOT = Path(omnigent.inner.__file__).resolve().parents[1]
+
+
+def _credential_proxy_parent_env(
+    helper_env: Mapping[str, str],
+    parent_env: Mapping[str, str],
+    spec: CredentialProxySpec,
+) -> dict[str, str]:
+    """Build the parent env for credential-proxy resolution without leaking other secrets."""
+    resolved = dict(helper_env)
+    for entry in spec.entries:
+        if entry.source.kind == "env" and entry.source.env:
+            value = parent_env.get(entry.source.env)
+            if value is not None:
+                resolved[entry.source.env] = value
+    return resolved
+
+
+def _write_credential_proxy_files(
+    env: dict[str, str],
+    files: Sequence[MaterializedFile],
+    tmpdir: Path,
+) -> None:
+    """Materialize placeholder-only credential-proxy files into the sandbox scratch dir."""
+    for spec in files:
+        path = tmpdir / spec.name
+        path.write_text(spec.content, encoding="utf-8")
+        os.chmod(path, spec.mode)
+        if spec.env_var is not None:
+            env[spec.env_var] = str(path)
+
+
+def _stop_launch_helpers(
+    *,
+    egress_handle: EgressProxyHandle | None,
+    git_ssh_broker: Any | None,
+    helper_tmpdir: Path | None,
+) -> None:
+    """Best-effort teardown of parent-side sandbox helpers and their scratch dir."""
+    if git_ssh_broker is not None:
+        try:
+            git_ssh_broker.stop()
+        except Exception:
+            logger.debug("Muse git SSH broker shutdown failed", exc_info=True)
+    if egress_handle is not None:
+        try:
+            egress_handle.stop()
+        except Exception:
+            logger.debug("Muse egress proxy shutdown failed", exc_info=True)
+    if helper_tmpdir is not None:
+        try:
+            cleanup_private_tmpdir(helper_tmpdir)
+        except Exception:
+            logger.debug("Muse sandbox scratch cleanup failed", exc_info=True)
 
 
 class MuseSandboxError(RuntimeError):
@@ -346,25 +412,60 @@ def _prepare_private_home(home: Path, user_config: Path) -> None:
 
 @dataclass(frozen=True)
 class MuseLaunch:
-    """One sandboxed ``muse serve`` invocation; ``cleanup`` after spawning."""
+    """One sandboxed ``muse serve`` invocation.
+
+    Call :meth:`cleanup` once the process has started to unlink the launcher
+    script, and :meth:`stop_helpers` when the process exits (or if spawning
+    fails) to tear down any parent-side egress proxy, git SSH broker, and
+    scratch directory.
+    """
 
     argv: tuple[str, ...]
     env: dict[str, str]
     cwd: str
     policy: SandboxPolicy
+    _egress_handle: EgressProxyHandle | None = None
+    _git_ssh_broker: Any | None = None
+    _helper_tmpdir: Path | None = None
 
     def cleanup(self) -> None:
         """Remove the launcher script. Safe once the process has started."""
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.argv[0])
 
+    def stop_helpers(self) -> None:
+        """Stop parent-side egress/git-SSH helpers and remove their scratch dir."""
+        _stop_launch_helpers(
+            egress_handle=self._egress_handle,
+            git_ssh_broker=self._git_ssh_broker,
+            helper_tmpdir=self._helper_tmpdir,
+        )
+
+    def close(self) -> None:
+        """Remove the launcher script and stop all parent-side helpers."""
+        self.cleanup()
+        self.stop_helpers()
+
 
 class MuseSandbox:
     """A resolved sandbox that every ``muse serve`` spawn is launched through."""
 
-    def __init__(self, policy: SandboxPolicy, workspace: Path) -> None:
+    def __init__(
+        self,
+        policy: SandboxPolicy,
+        workspace: Path,
+        *,
+        egress_rules: Sequence[str] = (),
+        egress_allow_private_destinations: bool = False,
+        credential_proxy: CredentialProxySpec | None = None,
+        git_ssh: Sequence[Any] = (),
+    ) -> None:
         self._policy = policy
         self._workspace = workspace
+        self._egress_rules = tuple(egress_rules)
+        self._egress_allow_private_destinations = egress_allow_private_destinations
+        self._credential_proxy = credential_proxy
+        self._git_ssh = tuple(git_ssh)
 
     @property
     def workspace(self) -> Path:
@@ -398,21 +499,32 @@ class MuseSandbox:
         if not policy.active:
             return None
         spec = os_env.sandbox
-        unsupported = [
-            name
-            for name in ("egress_rules", "credential_proxy", "git_ssh")
-            if spec is not None and getattr(spec, name, None)
-        ]
-        if unsupported:
-            # Each needs a helper started by the parent (the egress proxy or
-            # the git SSH relay), which this harness does not start yet.
+        egress_rules = (
+            tuple(spec.egress_rules) if spec is not None and spec.egress_rules else ()
+        )
+        egress_allow_private_destinations = bool(
+            spec is not None
+            and getattr(spec, "egress_allow_private_destinations", False)
+        )
+        credential_proxy = getattr(policy, "credential_proxy", None) or (
+            spec.credential_proxy if spec is not None else None
+        )
+        git_ssh = tuple(
+            getattr(policy, "git_ssh", None)
+            or (getattr(spec, "git_ssh", None) if spec is not None else None)
+            or ()
+        )
+        if credential_proxy is not None and not egress_rules:
             raise MuseSandboxError(
-                f"os_env.sandbox.{', '.join(unsupported)} not yet supported "
-                "for Muse: this harness does not start the egress proxy or "
-                "git SSH relay they need (see "
-                "https://github.com/R7L208/omnigent-muse/issues/30); remove "
-                "them, or set allow_network: false with the 'echo' provider"
+                "os_env.sandbox.credential_proxy requires os_env.sandbox.egress_rules"
             )
+        if egress_rules:
+            try:
+                parse_rules(list(egress_rules))
+            except ValueError as exc:
+                raise MuseSandboxError(
+                    f"invalid os_env.sandbox.egress_rules: {exc}"
+                ) from exc
         if policy.backend_type == "darwin_seatbelt":
             raise MuseSandboxError(
                 "Muse cannot run under the darwin_seatbelt sandbox yet (an "
@@ -446,7 +558,14 @@ class MuseSandbox:
             workspace,
             private_home(workspace),
         )
-        return cls(policy, workspace)
+        return cls(
+            policy,
+            workspace,
+            egress_rules=egress_rules,
+            egress_allow_private_destinations=egress_allow_private_destinations,
+            credential_proxy=credential_proxy,
+            git_ssh=git_ssh,
+        )
 
     def launch(
         self, executable: str, args: Sequence[str], env: Mapping[str, str]
@@ -503,19 +622,95 @@ class MuseSandbox:
         policy = dataclasses.replace(
             policy, mask_paths=[*(policy.mask_paths or []), *masks]
         )
-        policy = with_spawn_env_allowlist(policy, list(spawn_env))
-        # The launcher wraps at run time, where a failure only shows as an
-        # "initialize failed" with the host's stderr tail; probe it here.
+        helper_tmpdir: Path | None = None
+        egress_handle: EgressProxyHandle | None = None
+        git_ssh_broker: Any | None = None
+        launcher: str | None = None
         try:
+            if self._egress_rules or self._git_ssh:
+                helper_tmpdir = create_private_tmpdir()
+                policy = with_additional_write_roots(policy, [helper_tmpdir])
+            if self._egress_rules:
+                assert helper_tmpdir is not None
+                for key in _CONFLICTING_PROXY_ENV_VARS:
+                    spawn_env.pop(key, None)
+                credential_runtime = None
+                if self._credential_proxy is not None:
+                    parent_env = _credential_proxy_parent_env(
+                        spawn_env, os.environ, self._credential_proxy
+                    )
+                    credential_runtime = prepare_credential_proxy_runtime(
+                        self._credential_proxy,
+                        parent_env=parent_env,
+                        sandbox=policy,
+                        cwd=self._workspace,
+                    )
+                    spawn_env.update(credential_runtime.helper_env_updates)
+                    _write_credential_proxy_files(
+                        spawn_env, credential_runtime.sandbox_files, helper_tmpdir
+                    )
+                rewrites = (
+                    credential_runtime.rewrites
+                    if credential_runtime is not None
+                    else None
+                )
+                require_auth = bool(rewrites)
+                egress_handle = start_egress_proxy(
+                    rules=self._egress_rules,
+                    tmpdir=helper_tmpdir,
+                    allow_private_destinations=self._egress_allow_private_destinations,
+                    require_auth=require_auth,
+                    credential_rewrites=rewrites,
+                )
+                apply_egress_env(
+                    spawn_env,
+                    relay_port=egress_handle.relay_port,
+                    ca_bundle_path=egress_handle.ca_bundle_path,
+                    auth_token=egress_handle.auth_token if require_auth else None,
+                )
+                policy = dataclasses.replace(
+                    policy,
+                    allow_network=False,
+                    egress_relay_port=egress_handle.relay_port,
+                    egress_socket_path=str(egress_handle.socket_path),
+                )
+            if self._git_ssh:
+                assert helper_tmpdir is not None
+                from omnigent.inner.git_ssh import (
+                    apply_git_ssh_env,
+                    start_git_ssh_broker,
+                )
+
+                git_ssh_broker = start_git_ssh_broker(self._git_ssh, helper_tmpdir)
+                apply_git_ssh_env(spawn_env, git_ssh_broker)
+                policy = dataclasses.replace(
+                    policy, git_ssh_socket_path=str(git_ssh_broker.socket_path)
+                )
+            policy = with_spawn_env_allowlist(policy, list(spawn_env))
+            # The launcher wraps at run time, where a failure only shows as an
+            # "initialize failed" with the host's stderr tail; probe it here.
             get_backend(policy.backend_type).wrap_launcher_argv(
                 [sys.executable, "-c", "pass"], policy, self._workspace, target=binary
             )
-        except OSError as exc:
-            raise MuseSandboxError(f"cannot sandbox Muse: {exc}") from exc
-        launcher = create_exec_launcher(binary, policy, cwd=str(self._workspace))
-        return MuseLaunch(
-            argv=(launcher, *args, DISABLE_NATIVE_SANDBOX),
-            env=spawn_env,
-            cwd=str(self._workspace),
-            policy=policy,
-        )
+            launcher = create_exec_launcher(binary, policy, cwd=str(self._workspace))
+            return MuseLaunch(
+                argv=(launcher, *args, DISABLE_NATIVE_SANDBOX),
+                env=spawn_env,
+                cwd=str(self._workspace),
+                policy=policy,
+                _egress_handle=egress_handle,
+                _git_ssh_broker=git_ssh_broker,
+                _helper_tmpdir=helper_tmpdir,
+            )
+        except BaseException as exc:
+            if launcher is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(launcher)
+            _stop_launch_helpers(
+                egress_handle=egress_handle,
+                git_ssh_broker=git_ssh_broker,
+                helper_tmpdir=helper_tmpdir,
+            )
+            if isinstance(exc, (OSError, ValueError, TimeoutError)):
+                raise MuseSandboxError(f"cannot sandbox Muse: {exc}") from exc
+            raise

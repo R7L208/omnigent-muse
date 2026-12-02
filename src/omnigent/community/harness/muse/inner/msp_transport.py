@@ -8,7 +8,7 @@ import os
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from omnigent.inner.agent_env import clean_agent_env
 
@@ -64,7 +64,11 @@ def _first_str(*values: object) -> str | None:
 
 def _cleanup_abandoned_launch(task: asyncio.Future[MuseLaunch]) -> None:
     if not task.cancelled() and task.exception() is None:
-        task.result().cleanup()
+        launch = task.result()
+        launch.cleanup()
+        stop_helpers = getattr(launch, "stop_helpers", None)
+        if callable(stop_helpers):
+            stop_helpers()
 
 
 class MspTransport:
@@ -101,6 +105,7 @@ class MspTransport:
         self._provider = provider
         self._idle_timeout = idle_timeout
         self._sandbox = sandbox
+        self._stop_launch_helpers: Callable[[], None] | None = None
         self._spawn_lock = asyncio.Lock()
         self._approval_requirements: dict[tuple[str, str], JsonObject] = {}
         self._item_kinds: dict[str, str] = {}
@@ -146,17 +151,18 @@ class MspTransport:
         env = clean_agent_env(extra_allowed=self._env_passthrough, source=self._env)
         argv, cwd = [binary, *args], self._cwd
         cleanup: Callable[[], None] | None = None
+        stop_helpers: Callable[[], None] | None = None
         if self._sandbox is not None:
             # Rebuilt from the same resolved sandbox on every (re)spawn. The
-            # launch does file work (login copy, launcher script), so it
-            # runs off the event loop.
+            # launch does file work (login copy, launcher script) and may start
+            # parent-side egress/git-SSH helpers, so it runs off the event loop.
             pending = asyncio.ensure_future(
                 asyncio.to_thread(self._sandbox.launch, binary, args, env)
             )
             try:
                 launch = await asyncio.shield(pending)
             except asyncio.CancelledError:
-                # The thread still finishes; remove the launcher it writes.
+                # The thread still finishes; remove the launcher and stop helpers.
                 pending.add_done_callback(_cleanup_abandoned_launch)
                 raise
             except (MuseSandboxError, OSError) as exc:
@@ -165,17 +171,31 @@ class MspTransport:
                 ) from exc
             argv, cwd, env = list(launch.argv), launch.cwd, launch.env
             cleanup = launch.cleanup
+            candidate = getattr(launch, "stop_helpers", None)
+            if callable(candidate):
+                stop_helpers = cast(Callable[[], None], candidate)
         try:
-            return await MspClient.spawn(
+            client = await MspClient.spawn(
                 argv,
                 cwd=cwd,
                 env=env,
                 client_version=_package_version(),
                 client_title="Omnigent Muse",
             )
+        except BaseException:
+            if stop_helpers is not None:
+                stop_helpers()
+            raise
         finally:
             if cleanup is not None:
                 cleanup()
+        previous_helpers, self._stop_launch_helpers = (
+            self._stop_launch_helpers,
+            stop_helpers,
+        )
+        if previous_helpers is not None:
+            previous_helpers()
+        return client
 
     @property
     def active_provider(self) -> str | None:
@@ -324,10 +344,15 @@ class MspTransport:
 
     async def _discard_client(self) -> None:
         client, self._client = self._client, None
+        stop_helpers, self._stop_launch_helpers = self._stop_launch_helpers, None
         self._approval_requirements.clear()
         self._item_kinds.clear()
-        if client is not None:
-            await client.close()
+        try:
+            if client is not None:
+                await client.close()
+        finally:
+            if stop_helpers is not None:
+                stop_helpers()
 
     async def _handle_error(
         self, exc: Exception, *, preserve_session: bool = False

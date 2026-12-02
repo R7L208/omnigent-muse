@@ -6,14 +6,22 @@ needs an AppArmor ``userns`` profile for ``/usr/bin/bwrap``).
 
 from __future__ import annotations
 
+import http.server
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import psutil
 import pytest
-from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import (
+    CredentialProxyEntry,
+    CredentialProxySpec,
+    CredentialSourceSpec,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+)
 
 from omnigent.community.harness.muse.inner.msp_transport import MspTransport
 from omnigent.community.harness.muse.inner.sandbox_launch import (
@@ -162,3 +170,121 @@ async def test_real_muse_serve_handshakes_inside_sandbox(tmp_path: Path) -> None
 
     _, alive = psutil.wait_procs(tree, timeout=10)
     assert alive == []
+
+
+async def test_egress_rules_and_credential_proxy_work_end_to_end_under_bwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_headers: list[str | None] = []
+    secret_value = "e2e-upstream-token-42"
+    monkeypatch.setenv("MUSE_E2E_UPSTREAM", secret_value)
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_headers.append(self.headers.get("Authorization"))
+            body = f"path={self.path}".encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        probe = tmp_path / "bin" / "muse"
+        probe.parent.mkdir()
+        probe.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, urllib.error, urllib.request\n"
+            f"port = {port}\n"
+            "out = []\n"
+            "placeholder = os.environ.get('INJECTED_TOKEN', '')\n"
+            "out.append(f'placeholder={placeholder.startswith(\"oa_cred_\")}')\n"
+            "# Direct connection bypassing proxy must fail under isolated netns.\n"
+            "no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+            "try:\n"
+            "    no_proxy.open(f'http://127.0.0.1:{port}/allowed/ping', timeout=2)\n"
+            "    out.append('direct=ok')\n"
+            "except Exception:\n"
+            "    out.append('direct=blocked')\n"
+            "# Allowed path through HTTP_PROXY succeeds.\n"
+            "try:\n"
+            "    req = urllib.request.Request(\n"
+            "        f'http://127.0.0.1:{port}/allowed/ping',\n"
+            "        headers={'Authorization': f'Bearer {placeholder}'},\n"
+            "    )\n"
+            "    with urllib.request.urlopen(req, timeout=5) as resp:\n"
+            "        out.append(f'allowed={resp.status}:{resp.read().decode()}')\n"
+            "except Exception as exc:\n"
+            "    out.append(f'allowed=err:{exc}')\n"
+            "# Disallowed path through HTTP_PROXY is denied by egress proxy.\n"
+            "try:\n"
+            "    urllib.request.urlopen(f'http://127.0.0.1:{port}/denied/ping', timeout=5)\n"
+            "    out.append('denied=ok')\n"
+            "except urllib.error.HTTPError as exc:\n"
+            "    out.append(f'denied={exc.code}')\n"
+            "except Exception as exc:\n"
+            "    out.append(f'denied=err:{exc}')\n"
+            "with open(os.path.join(os.environ['PROBE_WORKSPACE'], 'egress.log'), 'w') as fh:\n"
+            "    fh.write('\\n'.join(out) + '\\n')\n"
+            f"os.execv({sys.executable!r}, [{sys.executable!r}, {str(FAKE_HOST)!r}])\n"
+        )
+        probe.chmod(0o755)
+        spec = OSEnvSpec(
+            sandbox=OSEnvSandboxSpec(
+                type="linux_bwrap",
+                read_paths=[str(FAKE_HOST.parent)],
+                write_paths=[str(workspace)],
+                egress_rules=["GET 127.0.0.1/allowed/**"],
+                egress_allow_private_destinations=True,
+                credential_proxy=CredentialProxySpec(
+                    entries=[
+                        CredentialProxyEntry(
+                            host="127.0.0.1",
+                            scheme="bearer",
+                            source=CredentialSourceSpec(
+                                kind="env", env="MUSE_E2E_UPSTREAM"
+                            ),
+                            inject_env=["INJECTED_TOKEN"],
+                        )
+                    ]
+                ),
+            )
+        )
+        sandbox = MuseSandbox.resolve(spec, cwd=workspace, provider="echo")
+        assert sandbox is not None
+        transport = await MspTransport.spawn(
+            executable=str(probe),
+            env={
+                "HOME": str(tmp_path / "home"),
+                "PATH": "/usr/bin:/bin",
+                "PROBE_WORKSPACE": str(workspace),
+            },
+            env_passthrough=("PROBE_WORKSPACE",),
+            provider="echo",
+            sandbox=sandbox,
+        )
+        try:
+            session_id = await transport.start_session(
+                workspace_root=str(workspace), model=None, approval_mode="onRequest"
+            )
+            assert session_id
+        finally:
+            await transport.close()
+
+        lines = (workspace / "egress.log").read_text().splitlines()
+        assert "placeholder=True" in lines
+        assert "direct=blocked" in lines
+        assert "allowed=200:path=/allowed/ping" in lines
+        assert "denied=403" in lines
+        assert seen_headers == [f"Bearer {secret_value}"]
+    finally:
+        server.shutdown()
+        server.server_close()
