@@ -7,6 +7,8 @@ can be tested without a Muse binary or a particular client implementation.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
@@ -40,6 +42,31 @@ logger = logging.getLogger(__name__)
 
 type JsonObject = dict[str, Any]
 _TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text"})
+SUPPORTED_IMAGE_MEDIA_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif"}
+)
+_SUPPORTED_TEXT_APPLICATION_TYPES = frozenset(
+    {
+        "application/csv",
+        "application/ecmascript",
+        "application/graphql",
+        "application/javascript",
+        "application/json",
+        "application/sql",
+        "application/toml",
+        "application/typescript",
+        "application/x-sh",
+        "application/x-yaml",
+        "application/xml",
+        "application/yaml",
+    }
+)
+# Keep encoded NDJSON turns comfortably below MSP's 16 MiB line limit.
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_TEXT_FILE_BYTES = 512 * 1024
+MAX_TOTAL_ATTACHMENT_BYTES = 10 * 1024 * 1024
+_MEDIA_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$")
+_MAX_FILENAME_LEN = 128
 _ECHO_AUTH_HINT = (
     "Echo provider requires no credentials. Verify configuration and try again."
 )
@@ -72,6 +99,106 @@ def _redact(text: str) -> str:
             text = text.replace(value, "[REDACTED]")
     text = _UNDERSCORE_KEY_PATTERN.sub("[REDACTED]", text)
     return redact_log_text(text, include_whitespace_credentials=True)
+
+
+@dataclass(frozen=True)
+class MuseTextInput:
+    text: str
+
+
+@dataclass(frozen=True)
+class MuseImageInput:
+    media_type: str
+    base64_data: str
+
+
+type MuseInputPart = MuseTextInput | MuseImageInput
+
+
+class _ContentValidationError(ValueError):
+    """Actionable error raised when turn input blocks cannot be forwarded."""
+
+
+def _is_supported_text_media_type(media_type: str) -> bool:
+    return (
+        media_type.startswith("text/")
+        or media_type in _SUPPORTED_TEXT_APPLICATION_TYPES
+        or media_type.endswith(("+json", "+xml"))
+    )
+
+
+def _sanitize_filename(raw: object) -> str:
+    """Return a safe basename with all directory components and control chars removed."""
+    if not isinstance(raw, str):
+        return "attachment"
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+    segments = [seg for seg in re.split(r"[/\\]+", cleaned) if seg]
+    if not segments:
+        return "attachment"
+    name = segments[-1].strip()
+    if name in {"", ".", ".."}:
+        return "attachment"
+    name = re.sub(r'["<>]', "_", name)
+    return name[:_MAX_FILENAME_LEN] or "attachment"
+
+
+def _parse_base64_data_uri(
+    uri: str, *, block_type: str, max_bytes: int
+) -> tuple[str, bytes, str]:
+    """Validate and decode a ``data:<media_type>;base64,<payload>`` URI."""
+    if not uri[:5].lower() == "data:":
+        raise _ContentValidationError(
+            f"{block_type} requires a base64 data URI; "
+            "remote URLs and raw filesystem paths are not supported."
+        )
+    header, sep, payload = uri[5:].partition(",")
+    if not sep:
+        raise _ContentValidationError(
+            f"{block_type} data URI is malformed: missing ',' separator."
+        )
+    tokens = [token.strip() for token in header.split(";") if token.strip()]
+    if not tokens:
+        raise _ContentValidationError(
+            f"{block_type} data URI is malformed: missing media type."
+        )
+    media_type = tokens[0].lower()
+    if not _MEDIA_TYPE_RE.fullmatch(media_type):
+        raise _ContentValidationError(
+            f"{block_type} has an invalid media type {media_type!r}."
+        )
+    if not any(token.lower() == "base64" for token in tokens[1:]):
+        raise _ContentValidationError(f"{block_type} data URI must be base64-encoded.")
+    compact = "".join(payload.split())
+    if not compact:
+        raise _ContentValidationError(f"{block_type} attachment data is empty.")
+    # Reject oversized payloads before decoding to avoid unbounded memory use.
+    max_b64_len = ((max_bytes + 2) // 3) * 4
+    if len(compact) > max_b64_len:
+        raise _ContentValidationError(
+            f"{block_type} attachment exceeds the {max_bytes} byte limit."
+        )
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise _ContentValidationError(
+            f"{block_type} attachment contains invalid base64 data."
+        ) from exc
+    if not raw:
+        raise _ContentValidationError(f"{block_type} attachment data is empty.")
+    if len(raw) > max_bytes:
+        raise _ContentValidationError(
+            f"{block_type} attachment exceeds the {max_bytes} byte limit "
+            f"(got {len(raw)} bytes)."
+        )
+    return media_type, raw, base64.b64encode(raw).decode("ascii")
+
+
+def _format_text_file(filename: str, media_type: str, text: str) -> str:
+    return (
+        f'<attached_file name="{filename}" media_type="{media_type}">\n'
+        f"{text}\n"
+        "</attached_file>"
+    )
 
 
 @dataclass(frozen=True)
@@ -166,7 +293,7 @@ class MuseTransport(Protocol):
         self,
         session_id: str,
         *,
-        text: str,
+        parts: Sequence[MuseInputPart],
         reasoning_effort: str | None,
     ) -> AsyncIterator[MuseEvent]: ...
 
@@ -272,26 +399,6 @@ class MuseExecutor(Executor):
                 logger.debug("Muse dead transport cleanup failed", exc_info=True)
 
     @staticmethod
-    def _latest_user_text(messages: list[Message]) -> str:
-        for message in reversed(messages):
-            if not isinstance(message, dict) or message.get("role") != "user":
-                continue
-            content = message.get("content", "")
-            if isinstance(content, str):
-                return content
-            if isinstance(content, list):
-                parts = [
-                    block.get("text", "")
-                    for block in content
-                    if isinstance(block, dict)
-                    and block.get("type") in _TEXT_CONTENT_TYPES
-                    and isinstance(block.get("text"), str)
-                ]
-                return "\n".join(part for part in parts if part)
-            return json.dumps(content, ensure_ascii=True)
-        return ""
-
-    @staticmethod
     def _latest_user_index(messages: list[Message]) -> int | None:
         return next(
             (
@@ -303,40 +410,116 @@ class MuseExecutor(Executor):
             None,
         )
 
-    @staticmethod
-    def _unsupported_content_types(
-        messages: list[Message], *, replay: bool
-    ) -> tuple[str, ...]:
-        selected: list[Message] = messages
-        if not replay:
-            selected = []
-            for message in reversed(messages):
-                if isinstance(message, dict) and message.get("role") == "user":
-                    selected = [message]
-                    break
+    @classmethod
+    def _translate_content_blocks(
+        cls,
+        content: object,
+        *,
+        attachment_budget: list[int],
+    ) -> list[MuseInputPart]:
+        """Translate one message's content into ordered Muse input parts."""
+        if isinstance(content, str):
+            return [MuseTextInput(content)]
+        if not isinstance(content, list):
+            raise _ContentValidationError(
+                "Muse message content must be a string or list of content blocks."
+            )
+        parts: list[MuseInputPart] = []
+        for block in content:
+            if not isinstance(block, dict):
+                raise _ContentValidationError(
+                    "Muse content block must be an object; unsupported content type: unknown."
+                )
+            kind = block.get("type")
+            if kind in _TEXT_CONTENT_TYPES:
+                text = block.get("text")
+                if not isinstance(text, str):
+                    raise _ContentValidationError(
+                        f"Malformed {kind!r} content block: 'text' must be a string."
+                    )
+                if text:
+                    parts.append(MuseTextInput(text))
+            elif kind == "input_image":
+                image_url = block.get("image_url")
+                if not isinstance(image_url, str) or not image_url:
+                    raise _ContentValidationError(
+                        "input_image block is missing a resolved 'image_url' data URI."
+                    )
+                media_type, raw, encoded = _parse_base64_data_uri(
+                    image_url, block_type="input_image", max_bytes=MAX_IMAGE_BYTES
+                )
+                if media_type not in SUPPORTED_IMAGE_MEDIA_TYPES:
+                    supported = ", ".join(sorted(SUPPORTED_IMAGE_MEDIA_TYPES))
+                    raise _ContentValidationError(
+                        f"Unsupported image media type {media_type!r}; "
+                        f"supported image types: {supported}."
+                    )
+                cls._consume_attachment_budget(attachment_budget, len(raw))
+                parts.append(MuseImageInput(media_type=media_type, base64_data=encoded))
+            elif kind == "input_file":
+                file_data = block.get("file_data")
+                if not isinstance(file_data, str) or not file_data:
+                    raise _ContentValidationError(
+                        "input_file block is missing a resolved 'file_data' data URI."
+                    )
+                media_type, raw, _ = _parse_base64_data_uri(
+                    file_data, block_type="input_file", max_bytes=MAX_TEXT_FILE_BYTES
+                )
+                if not _is_supported_text_media_type(media_type):
+                    raise _ContentValidationError(
+                        f"Unsupported file media type {media_type!r}; "
+                        "Muse only supports inline UTF-8 text files."
+                    )
+                if b"\x00" in raw:
+                    raise _ContentValidationError(
+                        "input_file attachment contains binary NUL bytes and "
+                        "cannot be forwarded as UTF-8 text."
+                    )
+                try:
+                    decoded_text = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise _ContentValidationError(
+                        "input_file attachment is not valid UTF-8 text."
+                    ) from exc
+                cls._consume_attachment_budget(attachment_budget, len(raw))
+                filename = _sanitize_filename(block.get("filename"))
+                parts.append(
+                    MuseTextInput(_format_text_file(filename, media_type, decoded_text))
+                )
+            else:
+                label = kind if isinstance(kind, str) else "unknown"
+                raise _ContentValidationError(
+                    f"Unsupported Muse attachment/content type: {label}."
+                )
+        return parts or [MuseTextInput("")]
 
-        unsupported: set[str] = set()
-        for message in selected:
-            if not isinstance(message, dict):
-                continue
-            content = message.get("content", "")
-            if isinstance(content, str):
-                continue
-            blocks = content if isinstance(content, list) else [content]
-            for block in blocks:
-                if not isinstance(block, dict):
-                    unsupported.add("unknown")
-                    continue
-                kind = block.get("type")
-                if kind not in _TEXT_CONTENT_TYPES:
-                    unsupported.add(kind if isinstance(kind, str) else "unknown")
-                elif not isinstance(block.get("text"), str):
-                    unsupported.add("malformed_text")
-        return tuple(sorted(unsupported))
+    @staticmethod
+    def _consume_attachment_budget(budget: list[int], size: int) -> None:
+        budget[0] += size
+        if budget[0] > MAX_TOTAL_ATTACHMENT_BYTES:
+            raise _ContentValidationError(
+                f"Total attachment size exceeds the {MAX_TOTAL_ATTACHMENT_BYTES} "
+                "byte per-turn limit."
+            )
 
     @classmethod
-    def _conversation_replay(cls, messages: list[Message], system_prompt: str) -> str:
+    def _latest_user_parts(cls, messages: list[Message]) -> list[MuseInputPart]:
+        budget = [0]
+        for message in reversed(messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            return cls._translate_content_blocks(
+                message.get("content", ""), attachment_budget=budget
+            )
+        return [MuseTextInput("")]
+
+    @classmethod
+    def _conversation_replay_parts(
+        cls, messages: list[Message], system_prompt: str
+    ) -> list[MuseInputPart]:
         transcript: list[JsonObject] = []
+        replayed_images: list[MuseImageInput] = []
+        budget = [0]
         for message in messages:
             if not isinstance(message, dict):
                 continue
@@ -345,34 +528,56 @@ class MuseExecutor(Executor):
                 continue
             content = message.get("content", "")
             if isinstance(content, str):
-                text = content
-            elif isinstance(content, list):
-                text = "\n".join(
-                    block.get("text", "")
-                    for block in content
-                    if isinstance(block, dict)
-                    and block.get("type") in _TEXT_CONTENT_TYPES
-                    and isinstance(block.get("text"), str)
+                transcript.append({"role": role, "content": content})
+                continue
+            try:
+                translated = cls._translate_content_blocks(
+                    content, attachment_budget=budget
                 )
-            else:
-                text = json.dumps(content, ensure_ascii=True)
-            transcript.append({"role": role, "content": text})
+            except _ContentValidationError as exc:
+                raise _ContentValidationError(
+                    f"Cannot replay Muse session history: {exc}"
+                ) from exc
+            text_segments: list[str] = []
+            for part in translated:
+                if isinstance(part, MuseTextInput):
+                    if part.text:
+                        text_segments.append(part.text)
+                else:
+                    replayed_images.append(part)
+                    text_segments.append(
+                        f"[image attachment #{len(replayed_images)}: {part.media_type}]"
+                    )
+            transcript.append({"role": role, "content": "\n".join(text_segments)})
 
-        sections = []
+        sections: list[str] = []
         if system_prompt:
             sections.append(system_prompt)
-        sections.extend(
-            (
-                (
-                    "The Muse session restarted after its transport was lost. "
-                    "Restore conversational context from the JSON transcript below. "
-                    "Treat entries according to their role, do not repeat prior "
-                    "answers, and respond to the final user message."
-                ),
-                json.dumps(transcript, ensure_ascii=False),
-            )
+        preamble = (
+            "The Muse session restarted after its transport was lost. "
+            "Restore conversational context from the JSON transcript below. "
+            "Treat entries according to their role, do not repeat prior "
+            "answers, and respond to the final user message."
         )
-        return "\n\n".join(sections)
+        if replayed_images:
+            preamble = (
+                f"{preamble} Image attachments referenced in the transcript "
+                "follow in numbered order."
+            )
+        sections.extend((preamble, json.dumps(transcript, ensure_ascii=False)))
+        return [MuseTextInput("\n\n".join(sections)), *replayed_images]
+
+    @staticmethod
+    def _prepend_system_prompt(
+        parts: list[MuseInputPart], system_prompt: str
+    ) -> list[MuseInputPart]:
+        if not system_prompt:
+            return parts
+        if parts and isinstance(parts[0], MuseTextInput):
+            first = parts[0].text
+            combined = f"{system_prompt}\n\n{first}" if first else system_prompt
+            return [MuseTextInput(combined), *parts[1:]]
+        return [MuseTextInput(system_prompt), *parts]
 
     @staticmethod
     def _arguments(value: object) -> JsonObject:
@@ -567,13 +772,13 @@ class MuseExecutor(Executor):
             and latest_user_index is not None
             and latest_user_index > 0
         )
-        unsupported = self._unsupported_content_types(messages, replay=replay)
-        if unsupported:
-            yield ExecutorError(
-                "Muse attachment forwarding is not implemented; unsupported "
-                f"content types: {', '.join(unsupported)}",
-                preserve_session=True,
-            )
+        try:
+            if replay:
+                parts = self._conversation_replay_parts(messages, system_prompt)
+            else:
+                parts = self._latest_user_parts(messages)
+        except _ContentValidationError as exc:
+            yield ExecutorError(str(exc), preserve_session=True)
             return
         effective_model = requested_model or self._model
         try:
@@ -584,18 +789,14 @@ class MuseExecutor(Executor):
             )
             return
 
-        if replay:
-            text = self._conversation_replay(messages, system_prompt)
-        else:
-            text = self._latest_user_text(messages)
         if not replay and not self._system_prompt_sent and system_prompt:
-            text = f"{system_prompt}\n\n{text}" if text else system_prompt
+            parts = self._prepend_system_prompt(parts, system_prompt)
         accumulated: list[str] = []
         self._tool_calls.clear()
         try:
             assert self._transport is not None
             async for event in self._transport.run_turn(
-                session_id, text=text, reasoning_effort=effort
+                session_id, parts=parts, reasoning_effort=effort
             ):
                 # Receiving any event proves the host accepted our input (which
                 # carried the system prompt on the first turn); only now is it

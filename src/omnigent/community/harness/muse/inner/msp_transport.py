@@ -27,8 +27,11 @@ from .muse_executor import (
     MuseApprovalChoice,
     MuseApprovalRequested,
     MuseEvent,
+    MuseImageInput,
+    MuseInputPart,
     MuseReasoningDelta,
     MuseTextDelta,
+    MuseTextInput,
     MuseToolCall,
     MuseTransportError,
     MuseTurnFinished,
@@ -208,20 +211,46 @@ class MspTransport:
         except (MspConnectionClosed, MspError, MspProtocolError) as exc:
             raise await self._handle_error(exc) from exc
 
+    @staticmethod
+    def _wire_parts(
+        *, text: str | None, parts: Sequence[MuseInputPart] | None
+    ) -> list[JsonObject]:
+        if parts is not None and text is not None:
+            raise ValueError("pass either parts or text, not both")
+        if parts is None:
+            if text is None:
+                raise ValueError("either parts or text must be provided")
+            return [{"type": "text", "text": text}]
+        wire: list[JsonObject] = []
+        for part in parts:
+            if isinstance(part, MuseTextInput):
+                wire.append({"type": "text", "text": part.text})
+            elif isinstance(part, MuseImageInput):
+                wire.append(
+                    {
+                        "type": "image",
+                        "mediaType": part.media_type,
+                        "base64Data": part.base64_data,
+                    }
+                )
+        return wire
+
     async def run_turn(
         self,
         session_id: str,
         *,
-        text: str,
-        reasoning_effort: str | None,
+        parts: Sequence[MuseInputPart] | None = None,
+        text: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> AsyncIterator[MuseEvent]:
+        wire_parts = self._wire_parts(text=text, parts=parts)
         try:
             client = await self._get_client()
             with client.open_stream(session_id) as stream:
                 try:
                     turn_id = await client.send_turn(
                         session_id,
-                        [{"type": "text", "text": text}],
+                        wire_parts,
                         reasoning_effort=reasoning_effort,
                     )
                 except MspError as exc:

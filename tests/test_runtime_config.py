@@ -4,7 +4,7 @@ import dataclasses
 import json
 import os
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -452,13 +452,13 @@ async def test_recovery_retains_non_default_runtime_configuration(
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[Any],
             reasoning_effort: str | None,
         ) -> AsyncIterator[Any]:
             self.turns.append(
                 {
                     "session_id": session_id,
-                    "text": text,
+                    "parts": list(parts),
                     "reasoning_effort": reasoning_effort,
                 }
             )
