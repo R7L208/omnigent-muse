@@ -162,6 +162,8 @@ class MuseTransport(Protocol):
         approval_mode: str,
     ) -> str: ...
 
+    async def set_model(self, session_id: str, model: str) -> None: ...
+
     def run_turn(
         self,
         session_id: str,
@@ -211,6 +213,7 @@ class MuseExecutor(Executor):
         self._transport: MuseTransport | None = None
         self._session_id: str | None = None
         self._active_turn_id: str | None = None
+        self._turn_in_progress = False
         self._system_prompt_sent = False
         self._needs_replay = False
         self._closed = False
@@ -537,18 +540,7 @@ class MuseExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        requested_model = config.model if config is not None else None
-        if (
-            requested_model
-            and requested_model != self._model
-            and (self._model is not None or self._session_id is not None)
-        ):
-            yield ExecutorError(
-                f"Muse session uses model {self._model!r}; cannot apply per-turn "
-                f"model {requested_model!r} without restarting the session.",
-                preserve_session=True,
-            )
-            return
+        requested_model = config.model if config is not None and config.model else None
         effort = self._reasoning_effort
         if config is not None:
             override = config.extra.get("reasoning_effort")
@@ -575,6 +567,43 @@ class MuseExecutor(Executor):
                 preserve_session=True,
             )
             return
+        if (
+            self._session_id is not None
+            and requested_model is not None
+            and requested_model != self._model
+        ):
+            if self._turn_in_progress or self._active_turn_id is not None:
+                yield ExecutorError(
+                    "Cannot switch Muse model while a turn is active; "
+                    "wait for the session to become idle.",
+                    preserve_session=True,
+                )
+                return
+            assert self._transport is not None
+            self._turn_in_progress = True
+            try:
+                await self._transport.set_model(self._session_id, requested_model)
+            except MuseTransportError as exc:
+                if exc.transport_dead:
+                    await self._discard_transport()
+                yield ExecutorError(
+                    f"Muse model switch failed: {_redact(describe_exception(exc))}",
+                    retryable=exc.retryable,
+                    preserve_session=exc.preserve_session,
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - unexpected errors become terminal events
+                logger.error(
+                    "Muse model switch failed: %s",
+                    _redact("".join(traceback.format_exception(exc))),
+                )
+                yield ExecutorError(
+                    f"Muse model switch failed: {_redact(describe_exception(exc))}"
+                )
+                return
+            finally:
+                self._turn_in_progress = False
+            self._model = requested_model
         effective_model = requested_model or self._model
         try:
             session_id = await self._ensure_session(effective_model)
@@ -592,6 +621,7 @@ class MuseExecutor(Executor):
             text = f"{system_prompt}\n\n{text}" if text else system_prompt
         accumulated: list[str] = []
         self._tool_calls.clear()
+        self._turn_in_progress = True
         try:
             assert self._transport is not None
             async for event in self._transport.run_turn(
@@ -662,6 +692,7 @@ class MuseExecutor(Executor):
             )
             yield ExecutorError(f"Muse turn failed: {_redact(describe_exception(exc))}")
         finally:
+            self._turn_in_progress = False
             self._active_turn_id = None
             self._tool_calls.clear()
 

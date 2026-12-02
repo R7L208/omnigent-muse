@@ -37,6 +37,8 @@ class FakeTransport:
     def __init__(self, events: list[MuseEvent | BaseException] | None = None) -> None:
         self.events = events or []
         self.starts: list[dict[str, Any]] = []
+        self.model_switches: list[tuple[str, str]] = []
+        self.set_model_error: BaseException | None = None
         self.turns: list[dict[str, Any]] = []
         self.decisions: list[tuple[str, str, str]] = []
         self.interrupts: list[tuple[str, str | None]] = []
@@ -46,6 +48,12 @@ class FakeTransport:
     async def start_session(self, **kwargs: Any) -> str:
         self.starts.append(kwargs)
         return "session-1"
+
+    async def set_model(self, session_id: str, model: str) -> None:
+        self.model_switches.append((session_id, model))
+        if self.set_model_error is not None:
+            error, self.set_model_error = self.set_model_error, None
+            raise error
 
     async def run_turn(
         self,
@@ -184,17 +192,146 @@ async def test_starts_once_injects_system_prompt_once_and_uses_latest_user_messa
     assert transport.turns[1]["text"] == "new"
 
 
-async def test_rejects_conflicting_per_turn_model_before_sending_prompt() -> None:
-    transport = FakeTransport()
+async def test_first_turn_per_turn_model_overrides_default_at_session_start() -> None:
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    executor = MuseExecutor(lambda: transport, model="model-a")
+
+    events = await collect(executor, config=ExecutorConfig(model="model-b"))
+
+    assert isinstance(events[-1], TurnComplete)
+    assert transport.starts == [
+        {"workspace_root": None, "model": "model-b", "approval_mode": "onRequest"}
+    ]
+    assert transport.model_switches == []
+    assert len(transport.turns) == 1
+
+
+async def test_switches_model_live_on_idle_session_without_restarting() -> None:
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    executor = MuseExecutor(lambda: transport, model="model-a")
+
+    await collect(executor)
+    events = await collect(executor, config=ExecutorConfig(model="model-b"))
+    # Repeating the newly active model must not send a redundant setModel.
+    await collect(executor, config=ExecutorConfig(model="model-b"))
+    # Omitting model keeps the newly active model without calling setModel.
+    await collect(executor)
+
+    assert isinstance(events[-1], TurnComplete)
+    assert len(transport.starts) == 1
+    assert transport.model_switches == [("session-1", "model-b")]
+    assert len(transport.turns) == 4
+
+
+async def test_unchanged_active_model_does_not_call_set_model() -> None:
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    executor = MuseExecutor(lambda: transport, model="model-a")
+
+    await collect(executor)
+    await collect(executor, config=ExecutorConfig(model="model-a"))
+
+    assert transport.model_switches == []
+    assert len(transport.turns) == 2
+
+
+async def test_rejected_model_switch_preserves_previous_model_and_session() -> None:
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    executor = MuseExecutor(lambda: transport, model="model-a")
+    await collect(executor)
+
+    transport.set_model_error = MuseTransportError(
+        f"unknown model {_FAKE_PROVIDER_KEY}", preserve_session=True
+    )
+    [error] = await collect(executor, config=ExecutorConfig(model="model-bad"))
+
+    assert isinstance(error, ExecutorError)
+    assert error.preserve_session is True
+    assert _FAKE_PROVIDER_KEY not in error.message
+    assert "[REDACTED]" in error.message
+    assert len(transport.turns) == 1
+    assert executor._session_id == "session-1"
+    assert executor._model == "model-a"
+
+    # Subsequent turn with the previous model succeeds without calling setModel.
+    events = await collect(executor, config=ExecutorConfig(model="model-a"))
+    assert isinstance(events[-1], TurnComplete)
+    assert transport.model_switches == [("session-1", "model-bad")]
+    assert len(transport.turns) == 2
+
+
+async def test_connection_loss_during_model_switch_triggers_dead_transport_recovery() -> (
+    None
+):
+    dead = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    replacement = FakeTransport([MuseTurnFinished("turn-2", "completed")])
+    transports = iter((dead, replacement))
+    executor = MuseExecutor(lambda: next(transports), model="model-a")
+
+    await collect(executor)
+    dead.set_model_error = MuseTransportError(
+        "host exited", retryable=True, transport_dead=True
+    )
+    [error] = await collect(executor, config=ExecutorConfig(model="model-b"))
+
+    assert isinstance(error, ExecutorError)
+    assert error.retryable is True
+    assert error.preserve_session is False
+    assert dead.closed is True
+    assert executor._session_id is None
+    assert executor._model == "model-a"
+    assert executor._needs_replay is True
+
+    # Next turn spawns a fresh transport directly with model-b and replays history.
     events = await collect(
-        MuseExecutor(lambda: transport, model="model-a"),
+        executor,
+        messages=[
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": "second"},
+        ],
         config=ExecutorConfig(model="model-b"),
     )
-    [error] = events
-    assert isinstance(error, ExecutorError)
-    assert "model-b" in error.message and "model-a" in error.message
-    assert error.preserve_session is True
-    assert transport.turns == []
+    assert isinstance(events[-1], TurnComplete)
+    assert replacement.starts == [
+        {"workspace_root": None, "model": "model-b", "approval_mode": "onRequest"}
+    ]
+    assert replacement.model_switches == []
+    assert (
+        "session restarted after its transport was lost" in replacement.turns[0]["text"]
+    )
+
+
+async def test_model_switch_rejected_while_turn_is_active() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingTransport(FakeTransport):
+        async def run_turn(
+            self,
+            session_id: str,
+            *,
+            text: str,
+            reasoning_effort: str | None,
+        ) -> AsyncIterator[MuseEvent]:
+            yield MuseTurnStarted("turn-live")
+            started.set()
+            await release.wait()
+            yield MuseTurnFinished("turn-live", "completed")
+
+    transport = BlockingTransport()
+    executor = MuseExecutor(lambda: transport, model="model-a")
+    running = asyncio.create_task(collect(executor))
+    await started.wait()
+    try:
+        [error] = await collect(executor, config=ExecutorConfig(model="model-b"))
+        assert isinstance(error, ExecutorError)
+        assert "idle" in error.message.lower()
+        assert error.preserve_session is True
+        assert transport.model_switches == []
+        assert executor._model == "model-a"
+    finally:
+        release.set()
+        await running
 
 
 async def test_rejects_invalid_per_turn_reasoning_effort_before_sending_prompt() -> (
@@ -226,16 +363,17 @@ async def test_forwards_minimal_per_turn_reasoning_effort() -> None:
     assert transport.turns[0]["reasoning_effort"] == "minimal"
 
 
-async def test_does_not_silently_apply_model_to_existing_default_session() -> None:
+async def test_switches_model_from_default_session_then_skips_redundant_calls() -> None:
     transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
     executor = MuseExecutor(lambda: transport)
     await collect(executor)
     events = await collect(executor, config=ExecutorConfig(model="model-late"))
-    assert len(transport.turns) == 1
-    [error] = events
-    assert isinstance(error, ExecutorError)
-    assert "model-late" in error.message
-    assert error.preserve_session is True
+    await collect(executor, config=ExecutorConfig(model="model-late"))
+
+    assert isinstance(events[-1], TurnComplete)
+    assert len(transport.starts) == 1
+    assert transport.model_switches == [("session-1", "model-late")]
+    assert len(transport.turns) == 3
 
 
 async def test_rejects_attachments_instead_of_silently_discarding_them() -> None:
