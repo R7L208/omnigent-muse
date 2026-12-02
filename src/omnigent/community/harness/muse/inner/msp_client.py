@@ -46,6 +46,20 @@ _STDERR_LINE_LIMIT = 2000
 _STDERR_RING_SIZE = 50
 _STDERR_QUOTED_LINES = 5
 _STDERR_QUOTED_LIMIT = 2000
+# Refresh observed descendants while a turn runs so an unsandboxed crash
+# (SIGKILL) still leaves core with an observed member in the process group.
+_PROCESS_TREE_REFRESH_INTERVAL = 0.25
+_TREE_REFRESH_METHODS = frozenset(
+    {
+        "item/started",
+        "item/updated",
+        "item/completed",
+        "approval/requested",
+        "turn/completed",
+        "turn/retracted",
+    }
+)
+_TURN_TERMINAL_METHODS = frozenset({"turn/completed", "turn/retracted"})
 # `clientInfo.name` must be a machine identifier (host rejects anything else).
 _CLIENT_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
@@ -234,6 +248,8 @@ class MspClient:
     _reader_task: asyncio.Task[None]
     _stderr_task: asyncio.Task[None]
     _writer_task: asyncio.Task[None]
+    _active_turns: set[str]
+    _tree_refresh_task: asyncio.Task[None] | None
 
     def __init__(self) -> None:
         raise TypeError("Use MspClient.spawn()")
@@ -265,6 +281,8 @@ class MspClient:
         self._did_close = False
         self.fingerprint = None
         self.host_version = None
+        self._active_turns = set()
+        self._tree_refresh_task = None
         self._reader_task = asyncio.create_task(self._read_loop(), name="msp-stdout")
         self._stderr_task = asyncio.create_task(self._stderr_loop(), name="msp-stderr")
         self._writer_task = asyncio.create_task(self._writer_loop(), name="msp-stdin")
@@ -674,7 +692,44 @@ class MspClient:
             )
         )
 
+    def _start_turn_tracking(self, turn_id: str) -> None:
+        self._active_turns.add(turn_id)
+        if self._closed.is_set():
+            return
+        if self._tree_refresh_task is None or self._tree_refresh_task.done():
+            self._tree_refresh_task = asyncio.create_task(
+                self._tree_refresh_loop(), name="msp-tree-refresh"
+            )
+
+    def _stop_turn_tracking(self, turn_id: str | None = None) -> None:
+        if turn_id is None:
+            self._active_turns.clear()
+        else:
+            self._active_turns.discard(turn_id)
+        if (
+            not self._active_turns
+            and self._tree_refresh_task is not None
+            and not self._tree_refresh_task.done()
+        ):
+            self._tree_refresh_task.cancel()
+
+    async def _tree_refresh_loop(self) -> None:
+        try:
+            while self._active_turns and not self._closed.is_set():
+                await asyncio.sleep(_PROCESS_TREE_REFRESH_INTERVAL)
+                if not self._active_turns or self._closed.is_set():
+                    return
+                _proc.refresh_process_tree(self._proc)
+        except asyncio.CancelledError:
+            pass
+
     def _fan_out(self, method: str, params: JsonObject) -> None:
+        if method in _TREE_REFRESH_METHODS:
+            _proc.refresh_process_tree(self._proc)
+        if method in _TURN_TERMINAL_METHODS:
+            turn_id = params.get("turnId")
+            if isinstance(turn_id, str):
+                self._stop_turn_tracking(turn_id)
         for handler in list(self._subscribers):
             try:
                 handler(method, params)
@@ -751,8 +806,10 @@ class MspClient:
     def _finish(self, error: BaseException) -> None:
         if self._closed.is_set():
             return
+        _proc.refresh_process_tree(self._proc)
         self._close_error = error
         self._closed.set()
+        self._stop_turn_tracking()
         caller = asyncio.current_task()
         for task in tuple(self._server_request_tasks):
             if task is not caller and not task.done() and not task.cancelling():
@@ -802,6 +859,11 @@ class MspClient:
                 self._reader_task,
                 self._stderr_task,
                 self._writer_task,
+                *(
+                    (self._tree_refresh_task,)
+                    if self._tree_refresh_task is not None
+                    else ()
+                ),
                 *(task for task in self._server_request_tasks if task is not caller),
             )
             for task in tasks:
@@ -894,7 +956,14 @@ class MspClient:
         command_id = mint_command_id()
         # Picks up descendants an earlier turn left running (see _stop_tree).
         _proc.refresh_process_tree(self._proc)
-        await self.command("turn/start", params, command_id=command_id, timeout=timeout)
+        self._start_turn_tracking(command_id)
+        try:
+            await self.command(
+                "turn/start", params, command_id=command_id, timeout=timeout
+            )
+        except BaseException:
+            self._stop_turn_tracking(command_id)
+            raise
         return command_id
 
     def open_stream(self, session_id: str) -> TurnStream:
