@@ -90,6 +90,9 @@ class _ScriptedClient:
         self.approval_calls: list[dict[str, Any]] = []
         self.approval_error: Exception | None = None
         self.turn_error: Exception | None = None
+        self.set_model_calls: list[tuple[str, str]] = []
+        self.set_model_error: Exception | None = None
+        self.set_model_result: dict[str, Any] = {"status": "accepted"}
         self.interrupt_error: Exception | None = None
         self.provider_id: object = None
         self.closed = False
@@ -119,6 +122,13 @@ class _ScriptedClient:
 
     async def close(self) -> None:
         self.closed = True
+
+    async def set_model(self, session_id: str, model: str) -> dict[str, Any]:
+        self.set_model_calls.append((session_id, model))
+        if self.set_model_error is not None:
+            error, self.set_model_error = self.set_model_error, None
+            raise error
+        return dict(self.set_model_result)
 
     async def interrupt_turn(self, *args: object, **kwargs: object) -> dict[str, str]:
         if self.interrupt_error is not None:
@@ -919,5 +929,65 @@ async def test_dead_client_cleanup_failure_preserves_connection_error() -> None:
         ]
 
     assert caught.value.transport_dead is True
+    assert client.closed is True
+    assert transport._client is None
+
+
+async def test_adapter_set_model_sends_session_set_model_frame(tmp_path: Path) -> None:
+    transport = await _transport(tmp_path)
+    try:
+        session_id = await transport.start_session(
+            workspace_root="/tmp/workspace",
+            model="model-a",
+            approval_mode="onRequest",
+        )
+        await transport.set_model(session_id, "model-b")
+        [frame] = _frames(tmp_path, "session/setModel")
+        assert frame["params"]["sessionId"] == session_id
+        assert frame["params"]["model"] == "model-b"
+    finally:
+        await transport.close()
+
+
+async def test_adapter_set_model_rejection_preserves_session() -> None:
+    client = _ScriptedClient()
+    client.set_model_error = MspError(
+        -32602, "unknown model", kind="invalidParams", data={"retryable": False}
+    )
+    transport = MspTransport(cast(Any, client))
+
+    with pytest.raises(MuseTransportError, match="unknown model") as caught:
+        await transport.set_model("s", "bad-model")
+
+    assert caught.value.preserve_session is True
+    assert caught.value.transport_dead is False
+    assert caught.value.retryable is False
+    assert client.closed is False
+
+
+async def test_adapter_set_model_rejected_status_preserves_session() -> None:
+    client = _ScriptedClient()
+    client.set_model_result = {"status": "rejected", "reason": "turn running"}
+    transport = MspTransport(cast(Any, client))
+
+    with pytest.raises(MuseTransportError, match="turn running") as caught:
+        await transport.set_model("s", "model-b")
+
+    assert caught.value.preserve_session is True
+    assert caught.value.transport_dead is False
+    assert client.closed is False
+
+
+async def test_adapter_set_model_connection_closed_discards_client() -> None:
+    client = _ScriptedClient()
+    client.set_model_error = MspConnectionClosed("host gone during setModel")
+    transport = MspTransport(cast(Any, client))
+
+    with pytest.raises(MuseTransportError, match="host gone") as caught:
+        await transport.set_model("s", "model-b")
+
+    assert caught.value.transport_dead is True
+    assert caught.value.retryable is True
+    assert caught.value.preserve_session is False
     assert client.closed is True
     assert transport._client is None

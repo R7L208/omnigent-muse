@@ -208,6 +208,25 @@ class MspTransport:
         except (MspConnectionClosed, MspError, MspProtocolError) as exc:
             raise await self._handle_error(exc) from exc
 
+    async def set_model(self, session_id: str, model: str) -> None:
+        try:
+            client = await self._get_client()
+            result = await client.set_model(session_id, model)
+        except MspError as exc:
+            # A rejected session/setModel leaves the established session and
+            # its previous model intact.
+            raise self._error(exc, preserve_session=True) from exc
+        except (MspConnectionClosed, MspProtocolError) as exc:
+            raise await self._handle_error(exc) from exc
+        status = result.get("status")
+        if status in {"rejected", "failed"}:
+            reason = _first_str(result.get("reason"), result.get("message"))
+            detail = f": {reason}" if reason else ""
+            raise MuseTransportError(
+                f"Muse rejected session/setModel ({status}){detail}",
+                preserve_session=True,
+            )
+
     async def run_turn(
         self,
         session_id: str,
