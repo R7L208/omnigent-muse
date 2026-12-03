@@ -13,7 +13,13 @@ from typing import Any
 
 import pytest
 from omnigent.inner import datamodel
-from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.datamodel import (
+    CredentialProxyEntry,
+    CredentialProxySpec,
+    CredentialSourceSpec,
+    OSEnvSandboxSpec,
+    OSEnvSpec,
+)
 from omnigent.inner.sandbox import SandboxPolicy
 
 from omnigent.community.harness.muse.inner import sandbox_launch
@@ -158,26 +164,56 @@ def _git_ssh_specs() -> list[OSEnvSandboxSpec]:
     return [spec(type="linux_bwrap", git_ssh=[git_ssh])]
 
 
-@pytest.mark.parametrize(
-    "sandbox_spec",
-    [
-        OSEnvSandboxSpec(type="linux_bwrap", egress_rules=["GET example.com/**"]),
-        OSEnvSandboxSpec(
+def test_resolve_accepts_egress_credential_proxy_and_git_ssh(
+    tmp_path: Path,
+    resolved: list[tuple[OSEnvSpec, Path]],
+) -> None:
+    egress_spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap",
+            egress_rules=["GET example.com/**"],
+            credential_proxy=CredentialProxySpec(entries=[]),
+        )
+    )
+    assert MuseSandbox.resolve(egress_spec, cwd=tmp_path, provider="meta") is not None
+
+    for git_spec in _git_ssh_specs():
+        assert (
+            MuseSandbox.resolve(
+                OSEnvSpec(sandbox=git_spec), cwd=tmp_path, provider="echo"
+            )
+            is not None
+        )
+
+
+def test_resolve_rejects_credential_proxy_without_egress_rules(
+    tmp_path: Path,
+    resolved: list[tuple[OSEnvSpec, Path]],
+) -> None:
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
             type="linux_bwrap",
             credential_proxy=CredentialProxySpec(entries=[]),
             egress_rules=[],
-        ),
-        *_git_ssh_specs(),
-    ],
-)
-def test_options_needing_a_parent_helper_are_rejected(
+        )
+    )
+
+    with pytest.raises(MuseSandboxError, match="requires os_env.sandbox.egress_rules"):
+        MuseSandbox.resolve(spec, cwd=tmp_path, provider="meta")
+
+
+def test_resolve_rejects_invalid_egress_rules(
     tmp_path: Path,
     resolved: list[tuple[OSEnvSpec, Path]],
-    sandbox_spec: OSEnvSandboxSpec,
 ) -> None:
-    spec = OSEnvSpec(sandbox=sandbox_spec)
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap",
+            egress_rules=["not-a-valid-rule"],
+        )
+    )
 
-    with pytest.raises(MuseSandboxError, match="not yet supported for Muse"):
+    with pytest.raises(MuseSandboxError, match="egress_rules"):
         MuseSandbox.resolve(spec, cwd=tmp_path, provider="meta")
 
 
@@ -948,3 +984,166 @@ def test_launch_unsets_release_info_when_missing(
 def test_resolve_binary_rejects_missing_executable(tmp_path: Path) -> None:
     with pytest.raises(MuseSandboxError, match="not found"):
         resolve_muse_binary(str(tmp_path / "missing-muse"))
+
+
+def test_launch_with_egress_rules_starts_proxy_and_stages_allowlisted_env(
+    tmp_path: Path, resolved: list[tuple[OSEnvSpec, Path]], omnigent_data: Path
+) -> None:
+    binary = _executable(tmp_path / "muse")
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap",
+            egress_rules=["GET example.com/**"],
+        )
+    )
+    sandbox = MuseSandbox.resolve(spec, cwd=tmp_path, provider="meta")
+    assert sandbox is not None
+
+    launch = sandbox.launch(
+        str(binary),
+        ["serve"],
+        {
+            "HOME": str(tmp_path / "home"),
+            "PATH": "/bin",
+            "ALL_PROXY": "socks5://stale.invalid:1080",
+            "NO_PROXY": "example.com",
+        },
+    )
+    try:
+        assert launch.policy.allow_network is False
+        assert launch.policy.egress_relay_port is not None
+        assert launch.policy.egress_socket_path is not None
+        socket_path = Path(launch.policy.egress_socket_path)
+        assert socket_path.exists()
+        assert socket_path.parent in launch.policy.write_roots
+        assert launch.env["HTTP_PROXY"] == (
+            f"http://127.0.0.1:{launch.policy.egress_relay_port}"
+        )
+        assert launch.env["HTTPS_PROXY"] == launch.env["HTTP_PROXY"]
+        assert "ALL_PROXY" not in launch.env
+        assert "NO_PROXY" not in launch.env
+        assert Path(launch.env["SSL_CERT_FILE"]).is_file()
+        assert launch.policy.spawn_env_allowlist == sorted(launch.env)
+        # cleanup() removes the launcher only; the proxy stays alive until stop_helpers().
+        launch.cleanup()
+        assert not Path(launch.argv[0]).exists()
+        assert socket_path.exists()
+    finally:
+        launch.close()
+    assert not socket_path.parent.exists()
+    launch.stop_helpers()  # idempotent
+
+
+def test_launch_with_credential_proxy_injects_placeholder_not_real_secret(
+    tmp_path: Path,
+    resolved: list[tuple[OSEnvSpec, Path]],
+    omnigent_data: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binary = _executable(tmp_path / "muse")
+    real_value = "real-upstream-bearer-value-987654"
+    monkeypatch.setenv("MUSE_UPSTREAM_BEARER", real_value)
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap",
+            egress_rules=["GET api.example.com/**"],
+            credential_proxy=CredentialProxySpec(
+                entries=[
+                    CredentialProxyEntry(
+                        host="api.example.com",
+                        scheme="bearer",
+                        source=CredentialSourceSpec(
+                            kind="env", env="MUSE_UPSTREAM_BEARER"
+                        ),
+                        inject_env=["EXAMPLE_BEARER"],
+                    )
+                ]
+            ),
+        )
+    )
+    sandbox = MuseSandbox.resolve(spec, cwd=tmp_path, provider="meta")
+    assert sandbox is not None
+
+    launch = sandbox.launch(
+        str(binary), ["serve"], {"HOME": str(tmp_path / "home"), "PATH": "/bin"}
+    )
+    try:
+        placeholder = launch.env["EXAMPLE_BEARER"]
+        assert placeholder.startswith("oa_cred_")
+        assert real_value not in placeholder
+        assert real_value not in json.dumps(launch.env)
+        assert real_value not in json.dumps(launch.policy.to_jsonable())
+        # Credential rewrites require authenticated proxy URLs.
+        assert "@127.0.0.1:" in launch.env["HTTPS_PROXY"]
+        assert "EXAMPLE_BEARER" in (launch.policy.spawn_env_allowlist or [])
+    finally:
+        launch.close()
+
+
+def test_launch_with_git_ssh_starts_broker_and_stages_env(
+    tmp_path: Path, resolved: list[tuple[OSEnvSpec, Path]], omnigent_data: Path
+) -> None:
+    git_specs = _git_ssh_specs()
+    if not git_specs:
+        pytest.skip("installed omnigent release does not support git_ssh")
+    binary = _executable(tmp_path / "muse")
+    sandbox = MuseSandbox.resolve(
+        OSEnvSpec(sandbox=git_specs[0]), cwd=tmp_path, provider="echo"
+    )
+    assert sandbox is not None
+
+    launch = sandbox.launch(
+        str(binary),
+        ["serve"],
+        {
+            "HOME": str(tmp_path / "home"),
+            "PATH": "/bin",
+            "SSH_AUTH_SOCK": "/tmp/host-agent.sock",
+        },
+    )
+    try:
+        assert launch.policy.git_ssh_socket_path is not None
+        socket_path = Path(launch.policy.git_ssh_socket_path)
+        assert socket_path.exists()
+        assert socket_path.parent in launch.policy.write_roots
+        assert "SSH_AUTH_SOCK" not in launch.env
+        assert launch.env["GIT_SSH_VARIANT"] == "ssh"
+        assert "GIT_SSH_COMMAND" in launch.env
+        assert launch.env["OMNIGENT_GIT_SSH_SOCKET"] == str(socket_path)
+        assert launch.policy.spawn_env_allowlist == sorted(launch.env)
+    finally:
+        launch.close()
+    assert not socket_path.parent.exists()
+
+
+def test_launch_failure_stops_started_egress_helper_and_removes_tmpdir(
+    tmp_path: Path,
+    resolved: list[tuple[OSEnvSpec, Path]],
+    backend: _FakeBackend,
+    omnigent_data: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binary = _executable(tmp_path / "muse")
+    created_tmpdirs: list[Path] = []
+    real_create = sandbox_launch.create_private_tmpdir
+
+    def track_tmpdir() -> Path:
+        path = real_create()
+        created_tmpdirs.append(path)
+        return path
+
+    monkeypatch.setattr(sandbox_launch, "create_private_tmpdir", track_tmpdir)
+    backend.error = OSError("bwrap probe failed")
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            type="linux_bwrap", egress_rules=["GET example.com/**"]
+        )
+    )
+    sandbox = MuseSandbox.resolve(spec, cwd=tmp_path, provider="meta")
+    assert sandbox is not None
+
+    with pytest.raises(MuseSandboxError, match="bwrap probe failed"):
+        sandbox.launch(str(binary), ["serve"], {"HOME": str(tmp_path / "home")})
+
+    assert len(created_tmpdirs) == 1
+    assert not created_tmpdirs[0].exists()
