@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -19,13 +20,17 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 
+from omnigent.community.harness.muse.inner import muse_executor as muse_executor_module
 from omnigent.community.harness.muse.inner.muse_executor import (
     MuseApprovalChoice,
     MuseApprovalRequested,
     MuseEvent,
     MuseExecutor,
+    MuseImageInput,
+    MuseInputPart,
     MuseReasoningDelta,
     MuseTextDelta,
+    MuseTextInput,
     MuseToolCall,
     MuseTransportError,
     MuseTurnFinished,
@@ -51,12 +56,14 @@ class FakeTransport:
         self,
         session_id: str,
         *,
-        text: str,
+        parts: Sequence[MuseInputPart],
         reasoning_effort: str | None,
     ) -> AsyncIterator[MuseEvent]:
+        text = "\n".join(part.text for part in parts if isinstance(part, MuseTextInput))
         self.turns.append(
             {
                 "session_id": session_id,
+                "parts": list(parts),
                 "text": text,
                 "reasoning_effort": reasoning_effort,
             }
@@ -238,31 +245,259 @@ async def test_does_not_silently_apply_model_to_existing_default_session() -> No
     assert error.preserve_session is True
 
 
-async def test_rejects_attachments_instead_of_silently_discarding_them() -> None:
-    transport = FakeTransport()
+def _data_uri(media_type: str, payload: bytes) -> str:
+    encoded = base64.b64encode(payload).decode("ascii")
+    return f"data:{media_type};base64,{encoded}"
+
+
+async def test_forwards_mixed_text_image_and_file_in_original_order() -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-png"
+    py_bytes = b"print('hello')\n"
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    executor = MuseExecutor(lambda: transport)
+
     events = await collect(
-        MuseExecutor(lambda: transport),
+        executor,
+        system_prompt="System rules.",
         messages=[
             {
                 "role": "user",
                 "content": [
-                    {"type": "input_text", "text": "describe this"},
-                    {"type": "input_image", "image_url": "data:image/png;base64,..."},
-                    {"type": "file", "file_id": "file-1"},
+                    {"type": "input_text", "text": "Before image"},
+                    {
+                        "type": "input_image",
+                        "image_url": _data_uri("image/png", png_bytes),
+                    },
+                    {"type": "input_text", "text": "Between attachments"},
+                    {
+                        "type": "input_file",
+                        "filename": "/Users/alice/private/repo/app.py",
+                        "file_data": _data_uri("text/x-python", py_bytes),
+                    },
+                    {"type": "input_text", "text": "After file"},
                 ],
             }
         ],
     )
 
-    assert events == [
-        ExecutorError(
-            "Muse attachment forwarding is not implemented; unsupported "
-            "content types: file, input_image",
-            preserve_session=True,
-        )
+    assert isinstance(events[-1], TurnComplete)
+    parts = transport.turns[0]["parts"]
+    assert parts == [
+        MuseTextInput("System rules.\n\nBefore image"),
+        MuseImageInput("image/png", base64.b64encode(png_bytes).decode("ascii")),
+        MuseTextInput("Between attachments"),
+        MuseTextInput(
+            '<attached_file name="app.py" media_type="text/x-python">\n'
+            "print('hello')\n\n"
+            "</attached_file>"
+        ),
+        MuseTextInput("After file"),
     ]
+    assert "/Users/alice" not in parts[3].text
+    assert "private/repo" not in parts[3].text
+
+
+async def test_system_prompt_prepended_when_first_part_is_image() -> None:
+    img_bytes = b"jpeg-bytes"
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    executor = MuseExecutor(lambda: transport)
+
+    events = await collect(
+        executor,
+        system_prompt="System rules.",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": _data_uri("image/jpeg", img_bytes),
+                    },
+                    {"type": "input_text", "text": "Describe"},
+                ],
+            }
+        ],
+    )
+
+    assert isinstance(events[-1], TurnComplete)
+    assert transport.turns[0]["parts"] == [
+        MuseTextInput("System rules."),
+        MuseImageInput("image/jpeg", base64.b64encode(img_bytes).decode("ascii")),
+        MuseTextInput("Describe"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "expected_name"),
+    [
+        ("/etc/passwd", "passwd"),
+        ("../../secret/notes.md", "notes.md"),
+        (r"C:\Users\bob\docs\report.txt", "report.txt"),
+        ("..", "attachment"),
+        ("", "attachment"),
+        (None, "attachment"),
+        ('bad"<name>.txt', "bad__name_.txt"),
+    ],
+)
+async def test_file_attachment_strips_filesystem_paths_from_filename(
+    raw_name: object, expected_name: str
+) -> None:
+    transport = FakeTransport([MuseTurnFinished("turn-1", "completed")])
+    events = await collect(
+        MuseExecutor(lambda: transport),
+        system_prompt="",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "filename": raw_name,
+                        "file_data": _data_uri("application/json", b'{"ok": true}'),
+                    }
+                ],
+            }
+        ],
+    )
+
+    assert isinstance(events[-1], TurnComplete)
+    [part] = transport.turns[0]["parts"]
+    assert isinstance(part, MuseTextInput)
+    assert part.text.startswith(
+        f'<attached_file name="{expected_name}" media_type="application/json">\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("block", "expected_substring"),
+    [
+        (
+            {"type": "file", "file_id": "file-1"},
+            "Unsupported Muse attachment/content type: file",
+        ),
+        (
+            {"type": "input_audio", "data": "abc"},
+            "Unsupported Muse attachment/content type: input_audio",
+        ),
+        ({"type": "input_image"}, "missing a resolved 'image_url'"),
+        (
+            {"type": "input_image", "image_url": "https://example.com/a.png"},
+            "base64 data URI",
+        ),
+        ({"type": "input_image", "image_url": "/tmp/a.png"}, "base64 data URI"),
+        ({"type": "input_image", "image_url": "data:image/png"}, "missing ','"),
+        ({"type": "input_image", "image_url": "data:image/png,raw"}, "base64-encoded"),
+        (
+            {"type": "input_image", "image_url": "data:image/png;base64,!!!"},
+            "invalid base64",
+        ),
+        ({"type": "input_image", "image_url": "data:image/png;base64,"}, "empty"),
+        (
+            {"type": "input_image", "image_url": _data_uri("image/svg+xml", b"<svg/>")},
+            "Unsupported image media type 'image/svg+xml'",
+        ),
+        ({"type": "input_file"}, "missing a resolved 'file_data'"),
+        ({"type": "input_file", "file_data": "file:///etc/passwd"}, "base64 data URI"),
+        (
+            {
+                "type": "input_file",
+                "file_data": _data_uri("application/pdf", b"%PDF-1.4"),
+            },
+            "Unsupported file media type 'application/pdf'",
+        ),
+        (
+            {"type": "input_file", "file_data": _data_uri("text/plain", b"\xff\xfe")},
+            "not valid UTF-8",
+        ),
+        (
+            {"type": "input_file", "file_data": _data_uri("text/plain", b"a\x00b")},
+            "binary NUL",
+        ),
+    ],
+)
+async def test_rejects_malformed_and_unsupported_attachments_with_actionable_errors(
+    block: dict[str, object], expected_substring: str
+) -> None:
+    transport = FakeTransport()
+    [error] = await collect(
+        MuseExecutor(lambda: transport),
+        messages=[{"role": "user", "content": [block]}],
+    )
+
+    assert isinstance(error, ExecutorError)
+    assert expected_substring in error.message
+    assert error.preserve_session is True
     assert transport.starts == []
     assert transport.turns == []
+
+
+async def test_enforces_per_attachment_and_total_size_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(muse_executor_module, "MAX_IMAGE_BYTES", 8)
+    monkeypatch.setattr(muse_executor_module, "MAX_TEXT_FILE_BYTES", 6)
+    monkeypatch.setattr(muse_executor_module, "MAX_TOTAL_ATTACHMENT_BYTES", 10)
+    transport = FakeTransport()
+
+    # Single image over per-image limit
+    [img_err] = await collect(
+        MuseExecutor(lambda: transport),
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": _data_uri("image/png", b"123456789"),
+                    }
+                ],
+            }
+        ],
+    )
+    assert isinstance(img_err, ExecutorError)
+    assert "exceeds the 8 byte limit" in img_err.message
+    assert img_err.preserve_session is True
+
+    # Single file over per-file limit
+    [file_err] = await collect(
+        MuseExecutor(lambda: transport),
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_data": _data_uri("text/plain", b"1234567"),
+                    }
+                ],
+            }
+        ],
+    )
+    assert isinstance(file_err, ExecutorError)
+    assert "exceeds the 6 byte limit" in file_err.message
+
+    # Two individually valid images whose combined size exceeds total budget
+    [total_err] = await collect(
+        MuseExecutor(lambda: transport),
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": _data_uri("image/png", b"123456"),
+                    },
+                    {
+                        "type": "input_image",
+                        "image_url": _data_uri("image/png", b"123456"),
+                    },
+                ],
+            }
+        ],
+    )
+    assert isinstance(total_err, ExecutorError)
+    assert "Total attachment size exceeds the 10 byte" in total_err.message
+    assert transport.starts == []
 
 
 @dataclass
@@ -418,7 +653,7 @@ async def test_interrupt_delegates_for_live_turn() -> None:
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[MuseInputPart],
             reasoning_effort: str | None,
         ) -> AsyncIterator[MuseEvent]:
             yield MuseTurnStarted("turn-live")
@@ -445,7 +680,7 @@ async def test_dead_transport_during_interrupt_clears_stale_session() -> None:
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[MuseInputPart],
             reasoning_effort: str | None,
         ) -> AsyncIterator[MuseEvent]:
             yield MuseTurnStarted("turn-live")
@@ -484,12 +719,14 @@ class FailFirstTurnTransport(FakeTransport):
         self,
         session_id: str,
         *,
-        text: str,
+        parts: Sequence[MuseInputPart],
         reasoning_effort: str | None,
     ) -> AsyncIterator[MuseEvent]:
+        text = "\n".join(part.text for part in parts if isinstance(part, MuseTextInput))
         self.turns.append(
             {
                 "session_id": session_id,
+                "parts": list(parts),
                 "text": text,
                 "reasoning_effort": reasoning_effort,
             }
@@ -612,7 +849,70 @@ async def test_partial_output_before_transport_death_replays_on_next_retry() -> 
     )
 
 
-async def test_recovery_rejects_attachments_anywhere_in_replayed_history() -> None:
+async def test_recovery_replay_preserves_valid_images_and_files() -> None:
+    png_bytes = b"\x89PNG-replay"
+    txt_bytes = b"alpha=1\n"
+    dead = FakeTransport(
+        [MuseTransportError("host exited", retryable=True, transport_dead=True)]
+    )
+    replacement = FakeTransport([MuseTurnFinished("turn-2", "completed")])
+    transports = iter((dead, replacement))
+    executor = MuseExecutor(lambda: next(transports))
+    await collect(executor)
+
+    events = await collect(
+        executor,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Inspect this screenshot"},
+                    {
+                        "type": "input_image",
+                        "image_url": _data_uri("image/png", png_bytes),
+                    },
+                ],
+            },
+            {"role": "assistant", "content": "Looks good."},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "filename": "/tmp/hidden/config.ini",
+                        "file_data": _data_uri("text/plain", txt_bytes),
+                    },
+                    {"type": "input_text", "text": "Now check config"},
+                ],
+            },
+        ],
+    )
+
+    assert isinstance(events[-1], TurnComplete)
+    replayed_parts = replacement.turns[0]["parts"]
+    assert len(replayed_parts) == 2
+    assert isinstance(replayed_parts[0], MuseTextInput)
+    assert replayed_parts[1] == MuseImageInput(
+        "image/png", base64.b64encode(png_bytes).decode("ascii")
+    )
+    assert (
+        "Image attachments referenced in the transcript follow"
+        in replayed_parts[0].text
+    )
+    transcript = json.loads(replayed_parts[0].text.rsplit("\n\n", 1)[-1])
+    assert transcript[0] == {
+        "role": "user",
+        "content": "Inspect this screenshot\n[image attachment #1: image/png]",
+    }
+    assert transcript[1] == {"role": "assistant", "content": "Looks good."}
+    assert (
+        '<attached_file name="config.ini" media_type="text/plain">'
+        in transcript[2]["content"]
+    )
+    assert "/tmp/hidden" not in transcript[2]["content"]
+
+
+async def test_recovery_rejects_malformed_attachments_in_replayed_history() -> None:
     dead = FakeTransport(
         [MuseTransportError("host exited", retryable=True, transport_dead=True)]
     )
@@ -621,7 +921,7 @@ async def test_recovery_rejects_attachments_anywhere_in_replayed_history() -> No
     executor = MuseExecutor(lambda: next(transports))
     await collect(executor)
 
-    events = await collect(
+    [error] = await collect(
         executor,
         messages=[
             {
@@ -633,26 +933,23 @@ async def test_recovery_rejects_attachments_anywhere_in_replayed_history() -> No
         ],
     )
 
-    assert events == [
-        ExecutorError(
-            "Muse attachment forwarding is not implemented; unsupported "
-            "content types: input_image",
-            preserve_session=True,
-        )
-    ]
+    assert isinstance(error, ExecutorError)
+    assert error.preserve_session is True
+    assert "Cannot replay Muse session history" in error.message
+    assert "base64 data URI" in error.message
     assert replacement.starts == []
 
 
 @pytest.mark.parametrize(
-    ("content", "kind"),
+    ("content", "expected"),
     [
-        ([{"type": "input_text"}], "malformed_text"),
+        ([{"type": "input_text"}], "Malformed 'input_text'"),
         ([{"type": "custom_blob", "value": "data"}], "custom_blob"),
         (["untyped block"], "unknown"),
     ],
 )
 async def test_rejects_malformed_and_unknown_content_blocks(
-    content: list[object], kind: str
+    content: list[object], expected: str
 ) -> None:
     transport = FakeTransport()
 
@@ -662,7 +959,7 @@ async def test_rejects_malformed_and_unknown_content_blocks(
     )
 
     assert isinstance(error, ExecutorError)
-    assert f"content types: {kind}" in error.message
+    assert expected in error.message
     assert transport.starts == []
 
 
@@ -969,13 +1266,13 @@ async def test_dead_transport_during_turn_clears_session() -> None:
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[MuseInputPart],
             reasoning_effort: str | None,
         ) -> AsyncIterator[MuseEvent]:
             self.turns.append(
                 {
                     "session_id": session_id,
-                    "text": text,
+                    "parts": list(parts),
                     "reasoning_effort": reasoning_effort,
                 }
             )
@@ -1180,7 +1477,7 @@ async def test_transport_and_startup_errors_are_redacted() -> None:
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[MuseInputPart],
             reasoning_effort: str | None,
         ) -> AsyncIterator[MuseEvent]:
             raise MuseTransportError(f"host said {_FAKE_PROVIDER_KEY}")
@@ -1235,7 +1532,7 @@ async def test_turn_failure_log_line_is_redacted(monkeypatch, caplog) -> None:
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[MuseInputPart],
             reasoning_effort: str | None,
         ) -> AsyncIterator[MuseEvent]:
             raise RuntimeError(f"boom {_FAKE_META_KEY} sk_fake_51HxAbC123def")
@@ -1264,7 +1561,7 @@ async def test_interrupt_failure_log_line_is_redacted(monkeypatch, caplog) -> No
             self,
             session_id: str,
             *,
-            text: str,
+            parts: Sequence[MuseInputPart],
             reasoning_effort: str | None,
         ) -> AsyncIterator[MuseEvent]:
             yield MuseTurnStarted("turn-live")

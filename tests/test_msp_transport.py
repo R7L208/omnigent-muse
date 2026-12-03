@@ -29,8 +29,10 @@ from omnigent.community.harness.muse.inner.muse_executor import (
     ExecutorError,
     MuseApprovalRequested,
     MuseExecutor,
+    MuseImageInput,
     MuseReasoningDelta,
     MuseTextDelta,
+    MuseTextInput,
     MuseToolCall,
     MuseTransportError,
     MuseTurnFinished,
@@ -921,3 +923,36 @@ async def test_dead_client_cleanup_failure_preserves_connection_error() -> None:
     assert caught.value.transport_dead is True
     assert client.closed is True
     assert transport._client is None
+
+
+async def test_adapter_forwards_ordered_text_and_image_parts_to_msp(
+    tmp_path: Path,
+) -> None:
+    transport = await _transport(tmp_path)
+    try:
+        session_id = await transport.start_session(
+            workspace_root="/tmp/workspace",
+            model="fake-model",
+            approval_mode="onRequest",
+        )
+        events = [
+            event
+            async for event in transport.run_turn(
+                session_id,
+                parts=[
+                    MuseTextInput("Look here:"),
+                    MuseImageInput("image/png", "aGVsbG8="),
+                    MuseTextInput("Explain it."),
+                ],
+                reasoning_effort=None,
+            )
+        ]
+        assert isinstance(events[-1], MuseTurnFinished)
+        [turn] = _frames(tmp_path, "turn/start")
+        assert turn["params"]["input"] == [
+            {"type": "text", "text": "Look here:"},
+            {"type": "image", "mediaType": "image/png", "base64Data": "aGVsbG8="},
+            {"type": "text", "text": "Explain it."},
+        ]
+    finally:
+        await transport.close()
