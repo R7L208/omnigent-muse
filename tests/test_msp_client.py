@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import re
+import signal
 import sys
 from collections.abc import Iterable
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 import psutil
 import pytest
 
+from omnigent.community.harness.muse.inner import msp_client as msp_client_module
 from omnigent.community.harness.muse.inner.msp_client import (
     MspApprovalRequested,
     MspClient,
@@ -534,6 +536,176 @@ async def test_close_gives_descendants_a_grace_period(tmp_path: Path) -> None:
     _, alive = psutil.wait_procs([child], timeout=10)
     assert alive == []
     assert done.read_text() == "ok\n"
+
+
+def _mid_turn_child_host(tmp_path: Path, *, emit_item: bool) -> Path:
+    """Write a host that spawns a detached-stdio child mid-turn and waits to be killed."""
+    host = tmp_path / "mid_turn_host.py"
+    pid_file = tmp_path / "child.pid"
+    host.write_text(
+        "import json, os, subprocess, sys, time\n"
+        f"PID_FILE = {str(pid_file)!r}\n"
+        f"EMIT_ITEM = {emit_item!r}\n"
+        "def send(obj):\n"
+        "    print(json.dumps(obj), flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    frame = json.loads(raw)\n"
+        "    method = frame.get('method')\n"
+        "    fid = frame.get('id')\n"
+        "    params = frame.get('params') or {}\n"
+        "    if method == 'initialize':\n"
+        "        send({'jsonrpc': '2.0', 'id': fid, 'result': {\n"
+        "            'schemaInfo': {'fingerprint': 'sha256:fake'},\n"
+        "            'serverInfo': {'version': '0.0.0-fake'},\n"
+        "        }})\n"
+        "    elif method == 'session/start':\n"
+        "        send({'jsonrpc': '2.0', 'id': fid, 'result': {\n"
+        "            'session': {'sessionId': 'sess-1', 'providerId': 'echo'}\n"
+        "        }})\n"
+        "    elif method == 'turn/start':\n"
+        "        cid = params.get('commandId', 'turn-1')\n"
+        "        send({'jsonrpc': '2.0', 'id': fid, 'result': {\n"
+        "            'status': 'accepted', 'commandId': cid\n"
+        "        }})\n"
+        "        child = subprocess.Popen(\n"
+        "            [sys.executable, '-c', 'import time; time.sleep(300)'],\n"
+        "            stdin=subprocess.DEVNULL,\n"
+        "            stdout=subprocess.DEVNULL,\n"
+        "            stderr=subprocess.DEVNULL,\n"
+        "        )\n"
+        "        tmp = PID_FILE + '.tmp'\n"
+        "        with open(tmp, 'w') as fh:\n"
+        "            fh.write(str(child.pid))\n"
+        "        os.replace(tmp, PID_FILE)\n"
+        "        if EMIT_ITEM:\n"
+        "            send({'jsonrpc': '2.0', 'method': 'item/started', 'params': {\n"
+        "                'sessionId': 'sess-1',\n"
+        "                'item': {'itemId': 'tool-1', 'turnId': cid, 'kind': 'toolCall'},\n"
+        "            }})\n"
+        "        time.sleep(300)\n"
+    )
+    return host
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+async def test_close_reaps_mid_turn_descendant_after_sigkill_via_timer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(msp_client_module, "_PROCESS_TREE_REFRESH_INTERVAL", 0.05)
+    refreshed_after_child = asyncio.Event()
+    pid_file = tmp_path / "child.pid"
+    real_refresh = msp_client_module._proc.refresh_process_tree
+
+    def spy_refresh(proc: Any) -> None:
+        real_refresh(proc)
+        if pid_file.exists():
+            refreshed_after_child.set()
+
+    monkeypatch.setattr(msp_client_module._proc, "refresh_process_tree", spy_refresh)
+    host = _mid_turn_child_host(tmp_path, emit_item=False)
+    client = await MspClient.spawn(
+        [sys.executable, "-u", str(host)], env=_spawn_env(tmp_path), label="test"
+    )
+    child: psutil.Process | None = None
+    try:
+        session = await client.start_session()
+        await client.send_turn(
+            session["sessionId"], [{"type": "text", "text": "spawn child"}]
+        )
+        async with asyncio.timeout(5):
+            await refreshed_after_child.wait()
+        child = _child(tmp_path)
+        assert child.is_running()
+        assert client._proc.pid is not None
+        os.kill(client._proc.pid, signal.SIGKILL)
+        async with asyncio.timeout(5):
+            await client.wait_closed()
+            await client._proc.wait()
+        assert client._proc.returncode == -signal.SIGKILL
+        await client.close()
+        _, alive = psutil.wait_procs([child], timeout=10)
+        assert alive == []
+    finally:
+        await client.close()
+        if child is not None and child.is_running():
+            child.kill()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+async def test_close_reaps_mid_turn_descendant_after_sigkill_via_item_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Disable the timer so reaping depends strictly on the item-event refresh.
+    monkeypatch.setattr(msp_client_module, "_PROCESS_TREE_REFRESH_INTERVAL", 60.0)
+    host = _mid_turn_child_host(tmp_path, emit_item=True)
+    client = await MspClient.spawn(
+        [sys.executable, "-u", str(host)], env=_spawn_env(tmp_path), label="test"
+    )
+    item_seen = asyncio.Event()
+    client.subscribe(
+        lambda method, _params: item_seen.set() if method == "item/started" else None
+    )
+    child: psutil.Process | None = None
+    try:
+        session = await client.start_session()
+        await client.send_turn(
+            session["sessionId"], [{"type": "text", "text": "spawn child"}]
+        )
+        async with asyncio.timeout(5):
+            await item_seen.wait()
+        child = _child(tmp_path)
+        assert child.is_running()
+        assert client._proc.pid is not None
+        os.kill(client._proc.pid, signal.SIGKILL)
+        async with asyncio.timeout(5):
+            await client.wait_closed()
+            await client._proc.wait()
+        assert client._proc.returncode == -signal.SIGKILL
+        await client.close()
+        _, alive = psutil.wait_procs([child], timeout=10)
+        assert alive == []
+    finally:
+        await client.close()
+        if child is not None and child.is_running():
+            child.kill()
+
+
+async def test_mid_turn_tree_refresh_stops_on_completion_and_rejection(
+    tmp_path: Path,
+) -> None:
+    client = await _spawn(tmp_path)
+    try:
+        session = await client.start_session()
+        with client.open_stream(session["sessionId"]) as stream:
+            turn_id = await client.send_turn(
+                session["sessionId"], [{"type": "text", "text": "hi"}]
+            )
+            _ = [event async for event in stream.follow(turn_id)]
+        assert client._active_turns == set()
+        task = client._tree_refresh_task
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+            assert task.done()
+    finally:
+        await client.close()
+
+    rejected = await _spawn(tmp_path, FAKE_MSP_DENY="turn/start")
+    try:
+        session = await rejected.start_session()
+        with pytest.raises(MspError):
+            await rejected.send_turn(
+                session["sessionId"], [{"type": "text", "text": "nope"}]
+            )
+        assert rejected._active_turns == set()
+        task = rejected._tree_refresh_task
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+            assert task.done()
+    finally:
+        await rejected.close()
 
 
 async def test_banner_line_tolerated(tmp_path: Path) -> None:
